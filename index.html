@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#000">
+<title>Teleprompter</title>
+<style>
+:root{--bg:#000;--ink:#f4f1ea;--dim:#5c5a55;--gold:#d9bf8c}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,sans-serif;overflow:hidden}
+button,input,textarea{font:inherit;color:inherit}
+button{background:#222;border:0;border-radius:12px;min-height:44px;padding:0 16px;cursor:pointer}
+button:focus-visible,textarea:focus-visible,input:focus-visible{outline:2px solid var(--gold);outline-offset:2px}
+.view{position:fixed;inset:0;display:none;flex-direction:column}
+.view.on{display:flex}
+#edit{padding:calc(16px + env(safe-area-inset-top)) 16px calc(16px + env(safe-area-inset-bottom));gap:12px;overflow:auto;background:#111}
+h1{margin:0;font-size:28px;line-height:1.1}
+textarea{flex:1;min-height:200px;width:100%;background:#1c1c1c;border:1px solid #333;border-radius:12px;padding:12px;font-size:17px;resize:none}
+.row{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.row label{flex:1;display:flex;flex-direction:column;font-size:14px;color:#bbb}
+input[type=range]{width:100%;accent-color:var(--gold);height:44px}
+.seg{display:flex;background:#1c1c1c;border-radius:12px;padding:4px;gap:4px}
+.seg button{flex:1;background:none}
+.seg button[aria-pressed=true]{background:var(--gold);color:#111;font-weight:600}
+.main{background:var(--gold);color:#111;font-weight:600;width:100%}
+.note{font-size:14px;color:#aaa;margin:0}
+#box{position:relative;flex:1;overflow-y:auto;padding:calc(16px + env(safe-area-inset-top)) 20px 80vh;scrollbar-width:none}
+#box::-webkit-scrollbar{display:none}
+#txt{font-weight:600;line-height:1.3}
+#txt span{transition:color .2s;cursor:pointer}
+#txt .said{color:var(--dim)}
+#txt .next{color:var(--gold)}
+#bar{display:flex;gap:8px;align-items:center;padding:10px 16px calc(10px + env(safe-area-inset-bottom));background:#111}
+#go{flex:1;font-weight:600}
+#go.live{background:var(--gold);color:#111}
+#heard{position:absolute;left:16px;right:16px;bottom:calc(76px + env(safe-area-inset-bottom));font-size:13px;color:#888;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+
+<section id="edit" class="view on">
+  <h1>Teleprompter</h1>
+  <textarea id="script" aria-label="Roteiro" placeholder="Cole aqui o roteiro do vídeo."></textarea>
+  <p class="note" id="est"></p>
+  <div class="seg" role="group" aria-label="Como o texto anda">
+    <button id="mVoice" aria-pressed="true">Segue a voz</button>
+    <button id="mAuto" aria-pressed="false">Velocidade fixa</button>
+  </div>
+  <div class="row">
+    <label>Tamanho da letra <input id="size" type="range" min="24" max="64" value="38"></label>
+    <label id="speedBox">Velocidade <input id="speed" type="range" min="1" max="10" value="4"></label>
+  </div>
+  <button class="main" id="open">Começar</button>
+</section>
+
+<section id="prompt" class="view">
+  <div id="box"><div id="txt"></div></div>
+  <div id="heard" aria-live="polite"></div>
+  <div id="bar">
+    <button id="back" aria-label="Voltar ao roteiro">✕</button>
+    <button id="top">Início</button>
+    <button id="slow" aria-label="Mais devagar">−</button>
+    <button id="fast" aria-label="Mais rápido">+</button>
+    <button id="go">Ouvir</button>
+  </div>
+</section>
+
+<script>
+{
+const $ = id => document.getElementById(id);
+const store = {get(k,d){try{return localStorage.getItem(k)??d}catch{return d}},set(k,v){try{localStorage.setItem(k,v)}catch{}}};
+const script = $('script'), size = $('size'), speed = $('speed'), box = $('box'), txt = $('txt'), goBtn = $('go');
+script.value = store.get('tp.script', '');
+size.value = store.get('tp.size', 38);
+speed.value = store.get('tp.speed', 4);
+let mode = store.get('tp.mode', 'voice');
+
+const esc = s => s.replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const norm = s => s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, ' ').trim().split(' ').filter(Boolean);
+// Reconhecimento erra plural e conjugação: palavras longas valem se começam igual.
+const same = (a, b) => a === b || (a?.length > 4 && b?.length > 4 && a.slice(0, 4) === b.slice(0, 4));
+
+let words = [], spans = [], pos = 0, live = false, last = 0, lock;
+
+function setMode(m) {
+  mode = m; store.set('tp.mode', m);
+  $('mVoice').setAttribute('aria-pressed', m === 'voice');
+  $('mAuto').setAttribute('aria-pressed', m === 'auto');
+  $('speedBox').style.display = m === 'auto' ? '' : 'none';
+}
+$('mVoice').onclick = () => setMode('voice');
+$('mAuto').onclick = () => setMode('auto');
+setMode(mode);
+
+function estimate() {
+  const n = norm(script.value).length;
+  $('est').textContent = n ? `${n} palavras · cerca de ${Math.round(n / 2.5)} s falando em ritmo normal` : '';
+}
+script.oninput = () => { store.set('tp.script', script.value); estimate(); };
+size.oninput = () => store.set('tp.size', size.value);
+speed.oninput = () => store.set('tp.speed', speed.value);
+estimate();
+
+function render() {
+  let i = 0;
+  txt.innerHTML = script.value.trim().split('\n').map(line =>
+    line.split(/\s+/).filter(Boolean).map(w => `<span data-i="${i++}">${esc(w)}</span>`).join(' ')
+  ).join('<br>');
+  spans = [...txt.querySelectorAll('span')];
+  words = spans.map(s => norm(s.textContent).join(''));
+  txt.style.fontSize = size.value + 'px';
+}
+
+// Marca o que já foi dito e põe a próxima palavra perto do topo, onde fica a lente.
+function go(n, smooth = true) {
+  pos = Math.max(0, Math.min(n, spans.length));
+  spans.forEach((s, i) => { s.className = i < pos ? 'said' : i === pos ? 'next' : ''; });
+  const s = spans[Math.min(pos, spans.length - 1)];
+  if (s) box.scrollTo({ top: s.offsetTop - box.clientHeight * 0.15, behavior: smooth ? 'smooth' : 'auto' });
+}
+
+// Procura as últimas palavras ditas logo à frente da posição atual.
+// ponytail: janela fixa de 12 palavras; frase repetida dentro dela pode pular, toque na palavra para corrigir.
+function hear(text) {
+  const said = norm(text).slice(-6);
+  for (const k of [3, 2, 1]) {
+    if (said.length < k) continue;
+    const tail = said.slice(-k);
+    if (k === 1 && tail[0].length < 4) return;
+    const end = Math.min(words.length, pos + (k === 1 ? 4 : 12));
+    for (let j = Math.max(pos, k - 1); j < end; j++) {
+      if (tail.every((w, i) => same(words[j - k + 1 + i], w))) return go(j + 1);
+    }
+  }
+}
+window.tpHear = hear; // usado só para testar a correspondência
+
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec;
+function listen(on) {
+  live = on;
+  goBtn.classList.toggle('live', on);
+  goBtn.textContent = on ? 'Pausar' : (mode === 'voice' ? 'Ouvir' : 'Rolar');
+  if (mode !== 'voice') return;
+  if (!on) { rec?.stop(); return; }
+  if (!SR) { listen(false); $('heard').textContent = 'Este navegador não reconhece voz. Use "Velocidade fixa".'; return; }
+  rec = new SR();
+  rec.lang = 'pt-BR'; rec.continuous = true; rec.interimResults = true;
+  rec.onresult = e => {
+    const t = [...e.results].slice(e.resultIndex).map(r => r[0].transcript).join(' ');
+    $('heard').textContent = t;
+    hear(t);
+  };
+  rec.onerror = e => {
+    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+      listen(false);
+      $('heard').textContent = 'Sem permissão de microfone. No iPhone: Ajustes › Safari › Microfone › Permitir.';
+    }
+  };
+  rec.onend = () => { if (live && mode === 'voice') try { rec.start(); } catch {} }; // o iPhone encerra sozinho em pausas
+  try { rec.start(); } catch {}
+}
+
+function tick(t) {
+  if (live && mode === 'auto') box.scrollTop += (t - last) / 1000 * speed.value * size.value * 0.12;
+  last = t;
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+
+$('open').onclick = async () => {
+  render();
+  $('prompt').classList.add('on'); $('edit').classList.remove('on');
+  ['slow', 'fast'].forEach(id => $(id).style.display = mode === 'auto' ? '' : 'none');
+  $('heard').textContent = '';
+  listen(false);
+  go(0, false);
+  try { lock = await navigator.wakeLock?.request('screen'); } catch {}
+};
+$('back').onclick = () => {
+  listen(false);
+  lock?.release?.(); lock = null;
+  $('edit').classList.add('on'); $('prompt').classList.remove('on');
+};
+$('top').onclick = () => go(0);
+goBtn.onclick = () => listen(!live);
+txt.onclick = e => { const i = e.target.dataset?.i; if (i != null) go(+i); };
+$('slow').onclick = () => { speed.value = Math.max(1, +speed.value - 1); store.set('tp.speed', speed.value); };
+$('fast').onclick = () => { speed.value = Math.min(10, +speed.value + 1); store.set('tp.speed', speed.value); };
+}
+</script>
+</body>
+</html>
